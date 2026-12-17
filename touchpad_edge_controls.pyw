@@ -433,15 +433,33 @@ class BrightnessController:
             self._pending_steps += steps
         self._event.set()
 
+    def _connect_wmi(self):
+        """Connect to WMI brightness interfaces and return (wmi, methods, cur)."""
+        wmi = win32com.client.GetObject("winmgmts:root/wmi")
+        methods = wmi.ExecQuery("SELECT * FROM WmiMonitorBrightnessMethods")[0]
+        cur = int(wmi.ExecQuery("SELECT CurrentBrightness FROM WmiMonitorBrightness")[0].CurrentBrightness)
+        return wmi, methods, cur
+
     def _worker(self) -> None:
         pythoncom.CoInitialize()
         try:
-            wmi = win32com.client.GetObject("winmgmts:root/wmi")
-            methods = wmi.ExecQuery("SELECT * FROM WmiMonitorBrightnessMethods")[0]
-            cur = int(wmi.ExecQuery("SELECT CurrentBrightness FROM WmiMonitorBrightness")[0].CurrentBrightness)
-            self._init_ok = True
-            self._ready.set()
-            log(f"WMI BrightnessController ready (current={cur}%)")
+            wmi = methods = None
+            cur = 100
+            for attempt in range(1, 21):
+                try:
+                    wmi, methods, cur = self._connect_wmi()
+                    self._init_ok = True
+                    self._ready.set()
+                    log(f"WMI BrightnessController ready (current={cur}%, attempt={attempt})")
+                    break
+                except Exception as exc:
+                    if attempt == 1:
+                        self._ready.set()
+                    log(f"WMI BrightnessController init retry {attempt}/20: {exc}")
+                    time.sleep(1.5)
+            else:
+                log("WMI BrightnessController init failed after 20 attempts")
+                return
 
             last_sync = time.monotonic()
             while True:
@@ -466,10 +484,12 @@ class BrightnessController:
                         last_sync = now
                     self._on_change(cur)
                 except Exception as exc:
-                    log(f"Brightness WMI error: {exc}")
-        except Exception as exc:
-            self._ready.set()
-            log(f"WMI BrightnessController init failed: {exc}")
+                    log(f"Brightness WMI error (reconnecting): {exc}")
+                    try:
+                        wmi, methods, cur = self._connect_wmi()
+                        self._on_change(cur)
+                    except Exception as exc2:
+                        log(f"Brightness WMI reconnect failed: {exc2}")
         finally:
             pythoncom.CoUninitialize()
 
@@ -757,8 +777,16 @@ def main() -> None:
         try:
             if msg == WM_APP_OSD:
                 osd_state["level"] = int(wparam)
-                user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+                rc_now = wintypes.RECT()
+                if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rc_now), 0):
+                    nx = rc_now.left + ((rc_now.right - rc_now.left) - OSD_W) // 2
+                    ny = rc_now.bottom - OSD_H - s(14)
+                else:
+                    nx, ny = osd_x, osd_y
+                # HWND_TOPMOST=-1, SWP_NOACTIVATE=0x0010 | SWP_SHOWWINDOW=0x0040
+                user32.SetWindowPos(hwnd, -1, nx, ny, OSD_W, OSD_H, 0x0010 | 0x0040)
                 user32.InvalidateRect(hwnd, None, True)
+                user32.UpdateWindow(hwnd)
                 user32.SetTimer(hwnd, 1, 1400, None)
                 return 0
             if msg == WM_TIMER:
